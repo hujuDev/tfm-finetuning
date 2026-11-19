@@ -32,6 +32,10 @@ def test_paper_assets_are_written_for_every_model(tmp_path) -> None:
         rows = [line for line in dataset_table.splitlines() if line.startswith(task)]
         assert len(rows) == count and all(line.count(" / ") == len(PAPER_MODELS) for line in rows)
         assert r"\textbf" in dataset_table
+        gain_table = (paper / f"tables/gains_{task}.tex").read_text()
+        rows = [line for line in gain_table.splitlines() if line.startswith(task)]
+        assert len(rows) == count and all(line.count(" & ") == len(PAPER_MODELS) for line in rows)
+        assert r"\mathbf" in gain_table
     assert numbers["datasets"] == 12 and numbers["tasks"] == {"Binary": 4, "Multiclass": 4, "Regression": 4}
     assert json.loads((paper / "numbers.json").read_text())["datasets"] == 12
     assert {row["model"] for row in numbers["cost"]} == set(PAPER_MODELS)

@@ -371,31 +371,40 @@ def _format_metric(value: float) -> str:
     return f"{value:.4f}"
 
 
+def _table_models(panel: pd.DataFrame) -> list[str]:
+    return [m for m in PAPER_MODELS if m in set(panel["model"])]
+
+
+def _table_header(models: Sequence[str]) -> list[str]:
+    """Column header shared by the per-dataset tables: the TabPFN versions grouped under one heading."""
+    tabpfn = [m for m in models if m.startswith("tabpfn")]
+    others = [m for m in models if not m.startswith("tabpfn")]
+    short = {"tabpfnv2": "v2", "tabpfnv25": "2.5", "tabpfnv3": "3", "tabpfnv35": "3.5", "tabpfnv35fast": "3.5-Fast"}
+    return [
+        # Upright tables: dataset names wrap in a fixed-width first column (needs the array package).
+        r"\begin{tabular}{>{\raggedright\arraybackslash}p{1.9cm}" + "c" * len(models) + "}",
+        r"\toprule",
+        " & "
+        + r"\multicolumn{%d}{c}{TabPFN}" % len(tabpfn)
+        + "".join(f" & {MODEL_LABELS[m]}" for m in others)
+        + r" \\",
+        r"\cmidrule(lr){2-%d}" % (len(tabpfn) + 1),
+        "Dataset" + "".join(f" & {short[m]}" for m in tabpfn) + " & " * len(others) + r" \\",
+        r"\midrule",
+    ]
+
+
 def write_dataset_tables(panel: pd.DataFrame, output_dir: Path) -> list[Path]:
     """Appendix tables (one per task type): raw test metric without and with SFT for every model and dataset.
 
     Values are means over the runs of a dataset; the best value of a dataset across all models and both methods is
     bold (every cell that shows the best value after rounding, so displayed ties are all bold).
     """
-    models = [m for m in PAPER_MODELS if m in set(panel["model"])]
-    tabpfn = [m for m in models if m.startswith("tabpfn")]
-    others = [m for m in models if not m.startswith("tabpfn")]
-    short = {"tabpfnv2": "v2", "tabpfnv25": "2.5", "tabpfnv3": "3", "tabpfnv35": "3.5", "tabpfnv35fast": "3.5-Fast"}
+    models = _table_models(panel)
     paths = []
     for task in TASK_ORDER:
         rows = panel.loc[panel["task_family"] == task]
-        lines = [
-            # Upright tables: dataset names wrap in a fixed-width first column (needs the array package).
-            r"\begin{tabular}{>{\raggedright\arraybackslash}p{1.9cm}" + "c" * len(models) + "}",
-            r"\toprule",
-            " & "
-            + r"\multicolumn{%d}{c}{TabPFN}" % len(tabpfn)
-            + "".join(f" & {MODEL_LABELS[m]}" for m in others)
-            + r" \\",
-            r"\cmidrule(lr){2-%d}" % (len(tabpfn) + 1),
-            "Dataset" + "".join(f" & {short[m]}" for m in tabpfn) + " & " * len(others) + r" \\",
-            r"\midrule",
-        ]
+        lines = _table_header(models)
         higher_is_better = task == "binary"
         # ROC-AUC values cluster near 1, so four decimals keep the best result distinguishable from close runners-up.
         fmt = (lambda value: f"{value:.4f}") if task == "binary" else _format_metric
@@ -423,6 +432,45 @@ def write_dataset_tables(panel: pd.DataFrame, output_dir: Path) -> list[Path]:
             lines.append(dataset.replace("_", " ") + " & " + " & ".join(cells) + r" \\")
         lines += [r"\bottomrule", r"\end{tabular}", ""]
         path = output_dir / f"datasets_{task}.tex"
+        path.write_text("\n".join(lines), encoding="utf-8")
+        paths.append(path)
+    return paths
+
+
+def write_gain_tables(panel: pd.DataFrame, output_dir: Path) -> list[Path]:
+    """Appendix tables (one per task type): the fine-tuning gain G of every model on every dataset.
+
+    G is the ROC-AUC difference (binary) or the log ratio of ICL to SFT log-loss or RMSE, averaged over the runs of a
+    dataset, so positive values favour SFT. The largest gain of a dataset is bold (displayed ties are all bold).
+    """
+    models = _table_models(panel)
+    paths = []
+    for task in TASK_ORDER:
+        rows = panel.loc[panel["task_family"] == task]
+        lines = _table_header(models)
+        # ROC-AUC differences are small, so they get one more decimal than the log ratios.
+        digits = 4 if task == "binary" else 3
+
+        def fmt(value: float, digits: int = digits) -> str:
+            if not np.isfinite(value):
+                return "--"
+            text = f"{value:+.{digits}f}"
+            # A rounded zero carries no sign.
+            return f"{0:.{digits}f}" if float(text) == 0 else text
+
+        for dataset in sorted(rows["dataset"].unique()):
+            subset = rows.loc[rows["dataset"] == dataset]
+            gains = {model: subset.loc[subset["model"] == model, "effect"] for model in models}
+            shown = {model: fmt(float(values.iloc[0])) if len(values) else "--" for model, values in gains.items()}
+            best = max((float(text) for text in shown.values() if text != "--"), default=None)
+            cells = []
+            for model in models:
+                text = shown[model]
+                cell = "--" if text == "--" else f"${text}$"
+                cells.append(rf"$\mathbf{{{text}}}$" if text != "--" and float(text) == best else cell)
+            lines.append(dataset.replace("_", " ") + " & " + " & ".join(cells) + r" \\")
+        lines += [r"\bottomrule", r"\end{tabular}", ""]
+        path = output_dir / f"gains_{task}.tex"
         path.write_text("\n".join(lines), encoding="utf-8")
         paths.append(path)
     return paths
@@ -466,6 +514,7 @@ def generate_paper_assets(*, paper_root: Path, config_path: Path = DEFAULT_CONFI
             repo_root=REPO_ROOT, results_root=results_root, analysis=analysis, studies=studies, output_dir=figures
         )
     write_dataset_tables(panel, tables)
+    write_gain_tables(panel, tables)
     gains = (
         panel.groupby(["model", "task_family"])["effect"]
         .agg(median="median", mean="mean", minimum="min", maximum="max")
