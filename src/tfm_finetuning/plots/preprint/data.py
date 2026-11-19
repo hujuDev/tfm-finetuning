@@ -10,12 +10,14 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
+from scipy import stats
 
 from tfm_finetuning.finetuning.datasets.preprocessing_protocol import normalize_preprocessing_protocol
-from tfm_finetuning.plots.common.model_display import PAPER_MODELS
+from tfm_finetuning.plots.common.model_display import CRITICAL_DIFFERENCE_ALPHA, PAPER_MODELS
 from tfm_finetuning.plots.overview.pattern_data import _add_normalized_scores, _metric_frame
 from tfm_finetuning.plots.overview.pattern_model_comparison import DEFAULT_DECISIVE_WINNER_MARGIN, _global_winner_table
 from tfm_finetuning.plots.results import read_runs
@@ -162,6 +164,37 @@ def best_overall(panel: pd.DataFrame) -> pd.DataFrame:
     """Per dataset, the model and method (``icl`` or ``sft``) with the strictly best normalized score."""
     winners = _global_winner_table(panel)
     return winners.loc[winners["strict_winner"], ["dataset", "task_family", "model", "method"]].reset_index(drop=True)
+
+
+def critical_difference_ranks(panel: pd.DataFrame, *, alpha: float = CRITICAL_DIFFERENCE_ALPHA) -> dict[str, Any]:
+    """Mean rank of every model with and without fine-tuning over all datasets, with Friedman--Nemenyi statistics.
+
+    Each dataset ranks all model--method pairs by normalized score (rank 1 is best, ties share the mean rank).
+    Normalized scores keep the order of the raw metric on a dataset, so the ranks match ranks of the raw metric.
+    """
+    columns = {"icl": "normalized_baseline", "sft": "normalized_selected"}
+    scores = pd.concat(
+        {
+            (model, method): panel.loc[panel["model"] == model].set_index("dataset")[column]
+            for model in models_present(panel)
+            for method, column in columns.items()
+        },
+        axis=1,
+    ).dropna()
+    ranks = scores.rank(axis=1, ascending=False, method="average")
+    datasets, entries = ranks.shape
+    critical_difference = float(
+        stats.studentized_range.ppf(1.0 - alpha, entries, np.inf)
+        * np.sqrt(entries * (entries + 1) / (12.0 * datasets))
+    )
+    mean_ranks = ranks.mean().rename("mean_rank").rename_axis(["model", "method"]).reset_index()
+    return {
+        "ranks": mean_ranks.sort_values("mean_rank", ignore_index=True),
+        "datasets": int(datasets),
+        "critical_difference": critical_difference,
+        "friedman_p": float(stats.friedmanchisquare(*(ranks[c] for c in ranks.columns)).pvalue),
+        "alpha": alpha,
+    }
 
 
 def cost_frame(

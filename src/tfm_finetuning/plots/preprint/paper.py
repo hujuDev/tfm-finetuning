@@ -37,6 +37,7 @@ from tfm_finetuning.plots.preprint.associations import plot_feature_associations
 from tfm_finetuning.plots.preprint.data import (
     best_overall,
     cost_frame,
+    critical_difference_ranks,
     cross_model_comparison,
     generation_summary,
     late_stage_table,
@@ -280,6 +281,74 @@ def plot_metric_agreement(gains: pd.DataFrame, output_dir: Path) -> tuple[Path, 
     return _save(fig, output_dir / "metric_agreement.pdf"), agreement
 
 
+def _critical_difference_groups(ranks: Sequence[float], critical_difference: float) -> list[tuple[int, int]]:
+    """Maximal runs of sorted mean ranks whose spread stays within the critical difference."""
+    groups: list[tuple[int, int]] = []
+    for left in range(len(ranks)):
+        right = left
+        while right + 1 < len(ranks) and ranks[right + 1] - ranks[left] <= critical_difference:
+            right += 1
+        if right > left and (not groups or right > groups[-1][1]):
+            groups.append((left, right))
+    return groups
+
+
+def plot_critical_difference(result: dict[str, Any], output_dir: Path) -> Path:
+    """Critical-difference diagram of mean ranks over all datasets, ICL (hollow, dashed) and SFT (filled)."""
+    ranks = result["ranks"]
+    count, cd = len(ranks), result["critical_difference"]
+    fig, ax = plt.subplots(figsize=(PREPRINT_WIDTH_INCHES, 2.3))
+    ax.set_axis_off()
+    # The labels carry the mean ranks, so the rank axis is compressed to leave room for them on both sides.
+    ax.set_xlim(-11.0, count + 10.4)
+    ax.set_ylim(0.0, 1.0)
+    axis_y, cd_y = 0.8, 0.95
+    ax.plot([1, count], [axis_y, axis_y], color=LEGEND_COLOR, linewidth=0.8)
+    for rank in range(1, count + 1):
+        ax.plot([rank, rank], [axis_y, axis_y + 0.03], color=LEGEND_COLOR, linewidth=0.8)
+        if rank % 2:
+            ax.text(rank, axis_y + 0.04, str(rank), ha="center", va="bottom", fontsize=FONT_SIZE)
+    ax.plot([1, 1 + cd], [cd_y, cd_y], color="#111827", linewidth=1.0)
+    for x in (1, 1 + cd):
+        ax.plot([x, x], [cd_y - 0.02, cd_y + 0.02], color="#111827", linewidth=1.0)
+    ax.text(1 + cd + 0.15, cd_y, f"CD = {cd:.2f}", ha="left", va="center", fontsize=FONT_SIZE)
+    mean_ranks = ranks["mean_rank"].tolist()
+    for index, (left, right) in enumerate(_critical_difference_groups(mean_ranks, cd)):
+        y = axis_y - 0.05 - index * 0.035
+        ax.plot(
+            [mean_ranks[left] - 0.05, mean_ranks[right] + 0.05],
+            [y, y],
+            color="#111827",
+            linewidth=1.8,
+            solid_capstyle="round",
+        )
+    half = (count + 1) // 2
+    levels = np.linspace(0.5, 0.02, half)
+    for index, row in ranks.iterrows():
+        left_side = index < half
+        y = levels[index] if left_side else levels[count - 1 - index]
+        model, method, rank = row["model"], row["method"], row["mean_rank"]
+        color, sft = MODEL_COLORS[model], row["method"] == "sft"
+        end = 0.95 if left_side else count + 0.05
+        ax.plot([rank, rank, end], [axis_y, y, y], color=color, linewidth=0.75, linestyle="-" if sft else "--")
+        ax.scatter(
+            [rank], [axis_y], s=16, facecolor=color if sft else "white", edgecolor=color, linewidth=0.9, zorder=3
+        )
+        label = f"{_display_label(model)} {method.upper()} ({rank:.2f})"
+        ax.text(
+            end - 0.1 if left_side else end + 0.1,
+            y,
+            label,
+            ha="right" if left_side else "left",
+            va="center",
+            fontsize=FONT_SIZE,
+            color=color,
+            fontweight="bold" if sft else "normal",
+        )
+    fig.subplots_adjust(left=0.0, right=1.0, top=1.0, bottom=0.0)
+    return _save(fig, output_dir / "critical_difference.pdf")
+
+
 def write_model_table(table: pd.DataFrame, output_dir: Path) -> Path:
     """LaTeX table (booktabs): normalized scores, SFT gain and within-model SFT wins per task type."""
     lines = [
@@ -515,6 +584,8 @@ def generate_paper_assets(*, paper_root: Path, config_path: Path = DEFAULT_CONFI
         )
     write_dataset_tables(panel, tables)
     write_gain_tables(panel, tables)
+    critical_difference = critical_difference_ranks(panel)
+    plot_critical_difference(critical_difference, figures)
     gains = (
         panel.groupby(["model", "task_family"])["effect"]
         .agg(median="median", mean="mean", minimum="min", maximum="max")
@@ -527,6 +598,10 @@ def generate_paper_assets(*, paper_root: Path, config_path: Path = DEFAULT_CONFI
         "scores_by_task": json.loads(summary.to_json(orient="records")),
         "gains_by_task": json.loads(gains.to_json(orient="records")),
         "late_stage": json.loads(late_stage.to_json(orient="records")),
+        "critical_difference": {
+            **{key: value for key, value in critical_difference.items() if key != "ranks"},
+            "ranks": json.loads(critical_difference["ranks"].to_json(orient="records")),
+        },
         "metric_agreement": agreement,
         "best_overall": json.loads(
             winners.groupby(["method", "model"])["dataset"]

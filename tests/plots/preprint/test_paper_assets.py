@@ -16,7 +16,7 @@ def test_paper_assets_are_written_for_every_model(tmp_path) -> None:
 
     numbers = generate_paper_assets(paper_root=paper, config_path=write_config(tmp_path, results))
 
-    for name in ("score_distributions", "dataset_wins", "metric_agreement"):
+    for name in ("score_distributions", "dataset_wins", "metric_agreement", "critical_difference"):
         assert (paper / "figures" / f"{name}.pdf").stat().st_size > 0
     assert sum(row["datasets"] for row in numbers["best_overall"]) == 12
     late_stage = (paper / "tables/late_stage.tex").read_text()
@@ -39,3 +39,6 @@ def test_paper_assets_are_written_for_every_model(tmp_path) -> None:
     assert numbers["datasets"] == 12 and numbers["tasks"] == {"Binary": 4, "Multiclass": 4, "Regression": 4}
     assert json.loads((paper / "numbers.json").read_text())["datasets"] == 12
     assert {row["model"] for row in numbers["cost"]} == set(PAPER_MODELS)
+    ranks = numbers["critical_difference"]["ranks"]
+    assert len(ranks) == 2 * len(PAPER_MODELS) and numbers["critical_difference"]["datasets"] == 12
+    assert sum(row["mean_rank"] for row in ranks) == sum(range(1, len(ranks) + 1))
