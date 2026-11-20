@@ -16,7 +16,7 @@ def test_paper_assets_are_written_for_every_model(tmp_path) -> None:
 
     numbers = generate_paper_assets(paper_root=paper, config_path=write_config(tmp_path, results))
 
-    for name in ("score_distributions", "dataset_wins", "metric_agreement", "critical_difference"):
+    for name in ("score_distributions", "dataset_wins", "metric_agreement", "critical_difference", "gain_heatmap"):
         assert (paper / "figures" / f"{name}.pdf").stat().st_size > 0
     assert sum(row["datasets"] for row in numbers["best_overall"]) == 12
     late_stage = (paper / "tables/late_stage.tex").read_text()
@@ -30,12 +30,8 @@ def test_paper_assets_are_written_for_every_model(tmp_path) -> None:
     for task, count in (("binary", 4), ("multiclass", 4), ("regression", 4)):
         dataset_table = (paper / f"tables/datasets_{task}.tex").read_text()
         rows = [line for line in dataset_table.splitlines() if line.startswith(task)]
-        assert len(rows) == count and all(line.count(" / ") == len(PAPER_MODELS) for line in rows)
-        assert r"\textbf" in dataset_table
-        gain_table = (paper / f"tables/gains_{task}.tex").read_text()
-        rows = [line for line in gain_table.splitlines() if line.startswith(task)]
-        assert len(rows) == count and all(line.count(" & ") == len(PAPER_MODELS) for line in rows)
-        assert r"\mathbf" in gain_table
+        assert len(rows) == count and all(line.count(r"\begin{tabular}[t]") == len(PAPER_MODELS) + 1 for line in rows)
+        assert r"\textbf" in dataset_table and r"\pm" in dataset_table
     assert numbers["datasets"] == 12 and numbers["tasks"] == {"Binary": 4, "Multiclass": 4, "Regression": 4}
     assert json.loads((paper / "numbers.json").read_text())["datasets"] == 12
     assert {row["model"] for row in numbers["cost"]} == set(PAPER_MODELS)

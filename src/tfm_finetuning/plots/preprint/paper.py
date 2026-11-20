@@ -20,7 +20,7 @@ import pandas as pd
 from matplotlib.colors import to_rgba
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
-from matplotlib.ticker import MultipleLocator
+from matplotlib.ticker import MaxNLocator, MultipleLocator
 
 from tfm_finetuning.plots.common.distribution_style import draw_distribution
 from tfm_finetuning.plots.common.model_display import (
@@ -293,6 +293,87 @@ def _critical_difference_groups(ranks: Sequence[float], critical_difference: flo
     return groups
 
 
+# Per-dataset gain heatmap: rows are datasets, so the row pitch must hold one line of FONT_SIZE text.
+GAIN_ROW_INCHES = 0.12
+GAIN_LABEL_CHARS = 28
+GAIN_METRICS = {
+    "binary": "ROC-AUC difference",
+    "multiclass": "log ratio of log-loss",
+    "regression": "log ratio of RMSE",
+}
+# A gain counts as clearly nonzero when it lies more than this many standard errors from zero.
+GAIN_SE_THRESHOLD = 2.0
+
+
+def _short_dataset(name: str) -> str:
+    text = name.replace("_", " ")
+    return text if len(text) <= GAIN_LABEL_CHARS else text[: GAIN_LABEL_CHARS - 1].rstrip() + "\u2026"
+
+
+def plot_gain_heatmap(panel: pd.DataFrame, output_dir: Path) -> Path:
+    """Fine-tuning gain G per dataset (rows) and model (columns), one panel per task type.
+
+    Blue cells mark gains for SFT and red cells for ICL. Each panel has its own symmetric color scale, capped at the 95th
+    percentile of |G| so a few extreme gains do not wash out the rest (the colorbar marks the cap). Dots mark gains
+    more than GAIN_SE_THRESHOLD standard errors (over runs) away from zero.
+    """
+    models = _table_models(panel)
+    datasets = {task: sorted(panel.loc[panel["task_family"] == task, "dataset"].unique()) for task in TASK_ORDER}
+    counts = [len(datasets[task]) for task in TASK_ORDER]
+    header, title, gap, bottom = 0.75, 0.22, 0.12, 0.08
+    height = GAIN_ROW_INCHES * sum(counts) + header + len(counts) * title + (len(counts) - 1) * gap + bottom
+    fig = plt.figure(figsize=(PREPRINT_WIDTH_INCHES, height))
+    left, right, bar = 1.95 / PREPRINT_WIDTH_INCHES, 0.86, 0.015
+    top = 1 - header / height
+    for index, task in enumerate(TASK_ORDER):
+        rows = panel.loc[panel["task_family"] == task].set_index(["dataset", "model"])
+        names = datasets[task]
+        gains = np.full((len(names), len(models)), np.nan)
+        significant = np.zeros_like(gains, dtype=bool)
+        for i, dataset in enumerate(names):
+            for j, model in enumerate(models):
+                if (dataset, model) in rows.index:
+                    row = rows.loc[(dataset, model)]
+                    gains[i, j] = float(row["effect"])
+                    se = float(row["effect_se"])
+                    significant[i, j] = np.isfinite(se) and abs(gains[i, j]) > GAIN_SE_THRESHOLD * se
+        limit = float(np.nanquantile(np.abs(gains), 0.95))
+        panel_top = top - title / height
+        panel_height = GAIN_ROW_INCHES * len(names) / height
+        ax = fig.add_axes((left, panel_top - panel_height, right - left, panel_height))
+        image = ax.imshow(gains, cmap="RdBu", vmin=-limit, vmax=limit, aspect="auto", interpolation="nearest")
+        ys, xs = np.nonzero(significant)
+        ax.scatter(xs, ys, s=4, color="#1f2937", edgecolors="white", linewidths=0.4, zorder=3)
+        ax.set_yticks(range(len(names)), [_short_dataset(name) for name in names])
+        ax.set_xticks(range(len(models)))
+        ax.set_xticks(np.arange(-0.5, len(models)), minor=True)
+        ax.set_yticks(np.arange(-0.5, len(names)), minor=True)
+        ax.grid(which="minor", color="white", linewidth=0.6)
+        ax.tick_params(which="both", length=0, labelsize=FONT_SIZE)
+        if index == 0:
+            ax.xaxis.tick_top()
+            ax.set_xticklabels([_display_label(m) for m in models], rotation=35, ha="left", rotation_mode="anchor")
+        else:
+            ax.set_xticklabels([])
+        ax.spines[:].set_visible(False)
+        ax.set_title(
+            f"{TASK_LABELS[task]} ({GAIN_METRICS[task]}), {len(names)} datasets",
+            fontsize=FONT_SIZE,
+            fontweight="bold",
+            loc="left",
+            x=-(left * PREPRINT_WIDTH_INCHES - 0.05) / ((right - left) * PREPRINT_WIDTH_INCHES),
+            pad=2,
+        )
+        cax = fig.add_axes((right + 0.015, panel_top - panel_height, bar, panel_height))
+        extend = "both" if np.nanmax(np.abs(gains)) > limit else "neither"
+        colorbar = fig.colorbar(image, cax=cax, extend=extend)
+        colorbar.ax.yaxis.set_major_locator(MaxNLocator(5, symmetric=True))
+        colorbar.ax.tick_params(labelsize=FONT_SIZE, length=2)
+        colorbar.outline.set_linewidth(0.4)
+        top = panel_top - panel_height - gap / height
+    return _save(fig, output_dir / "gain_heatmap.pdf")
+
+
 def plot_critical_difference(result: dict[str, Any], output_dir: Path) -> Path:
     """Critical-difference diagram of mean ranks over all datasets, ICL (hollow, dashed) and SFT (filled)."""
     ranks = result["ranks"]
@@ -426,39 +507,72 @@ def write_cost_table(cost: pd.DataFrame, output_dir: Path) -> Path:
     return path
 
 
-def _format_metric(value: float) -> str:
-    """Fixed-point with three significant digits for small values, so RMSE on any scale stays readable."""
-    if not np.isfinite(value):
-        return "--"
+def _metric_decimals(value: float) -> int:
+    """Decimals for three significant digits on small values, so RMSE on any scale stays readable."""
     magnitude = abs(value)
     if magnitude >= 100:
-        return f"{value:.0f}"
+        return 0
     if magnitude >= 10:
-        return f"{value:.1f}"
+        return 1
     if magnitude >= 0.1:
-        return f"{value:.3f}"
-    return f"{value:.4f}"
+        return 3
+    return 4
+
+
+def _format_metric(value: float) -> str:
+    if not np.isfinite(value):
+        return "--"
+    return f"{value:.{_metric_decimals(value)}f}"
+
+
+def _with_se(text: str, se: float, decimals: int, *, strip_zero: bool) -> str:
+    """Append a small ``±SE`` with the decimals of the value (nothing when a dataset has a single run)."""
+    if not np.isfinite(se):
+        return text
+    se_text = f"{se:.{decimals}f}"
+    if strip_zero:
+        se_text = se_text.removeprefix("0")
+    return rf"{text}{{\tiny$\pm${se_text}}}"
+
+
+def _stack(top: str, bottom: str) -> str:
+    return rf"\begin{{tabular}}[t]{{@{{}}c@{{}}}}{top}\\{bottom}\end{{tabular}}"
+
+
+# A thin rule between datasets, since stacked cells and wrapped dataset names make row boundaries hard to see.
+DATASET_RULE = r"\specialrule{0.2pt}{0pt}{0pt}"
+# Labels the stacked values in the per-dataset score tables: ICL on top, SFT below.
+METHOD_LABELS = _stack(r"{\tiny ICL}", r"{\tiny SFT}")
 
 
 def _table_models(panel: pd.DataFrame) -> list[str]:
     return [m for m in PAPER_MODELS if m in set(panel["model"])]
 
 
-def _table_header(models: Sequence[str]) -> list[str]:
-    """Column header shared by the per-dataset tables: the TabPFN versions grouped under one heading."""
+def _table_header(models: Sequence[str], *, method_column: bool = False) -> list[str]:
+    """Column header shared by the per-dataset tables: the TabPFN versions grouped under one heading.
+
+    ``method_column`` adds a narrow column after the dataset name that labels the stacked ICL and SFT values.
+    """
     tabpfn = [m for m in models if m.startswith("tabpfn")]
     others = [m for m in models if not m.startswith("tabpfn")]
     short = {"tabpfnv2": "v2", "tabpfnv25": "2.5", "tabpfnv3": "3", "tabpfnv35": "3.5", "tabpfnv35fast": "3.5-Fast"}
+    extra = " &" if method_column else ""
+    first = 2 + int(method_column)
     return [
         # Upright tables: dataset names wrap in a fixed-width first column (needs the array package).
-        r"\begin{tabular}{>{\raggedright\arraybackslash}p{1.9cm}" + "c" * len(models) + "}",
+        r"\begin{tabular}{>{\raggedright\arraybackslash}p{1.9cm}"
+        + (r"@{\hspace{3pt}}l" if method_column else "")
+        + "c" * len(models)
+        + "}",
         r"\toprule",
-        " & "
+        extra
+        + " & "
         + r"\multicolumn{%d}{c}{TabPFN}" % len(tabpfn)
         + "".join(f" & {MODEL_LABELS[m]}" for m in others)
         + r" \\",
-        r"\cmidrule(lr){2-%d}" % (len(tabpfn) + 1),
-        "Dataset" + "".join(f" & {short[m]}" for m in tabpfn) + " & " * len(others) + r" \\",
+        r"\cmidrule(lr){%d-%d}" % (first, first + len(tabpfn) - 1),
+        "Dataset" + extra + "".join(f" & {short[m]}" for m in tabpfn) + " & " * len(others) + r" \\",
         r"\midrule",
     ]
 
@@ -466,29 +580,37 @@ def _table_header(models: Sequence[str]) -> list[str]:
 def write_dataset_tables(panel: pd.DataFrame, output_dir: Path) -> list[Path]:
     """Appendix tables (one per task type): raw test metric without and with SFT for every model and dataset.
 
-    Values are means over the runs of a dataset; the best value of a dataset across all models and both methods is
-    bold (every cell that shows the best value after rounding, so displayed ties are all bold).
+    Each cell stacks the ICL value over the SFT value, as means over the runs of a dataset with their standard errors.
+    The best value of a dataset across all models and both methods is bold (every cell that shows the best value
+    after rounding, so displayed ties are all bold).
     """
     models = _table_models(panel)
     paths = []
     for task in TASK_ORDER:
         rows = panel.loc[panel["task_family"] == task]
-        lines = _table_header(models)
+        lines = _table_header(models, method_column=True)
         higher_is_better = task == "binary"
         # ROC-AUC values cluster near 1, so four decimals keep the best result distinguishable from close runners-up.
-        fmt = (lambda value: f"{value:.4f}") if task == "binary" else _format_metric
-        if task != "regression":
-            # ROC-AUC and these log-losses lie below 1; dropping the leading zero keeps eight model columns in the
-            # text width.
-            fmt = (lambda base: lambda value: base(value).removeprefix("0"))(fmt)
+        decimals = (lambda value: 4) if task == "binary" else _metric_decimals
+        # ROC-AUC and these log-losses lie below 1; dropping the leading zero keeps eight model columns in the text
+        # width.
+        strip_zero = task != "regression"
+
+        def fmt(value: float, decimals=decimals, strip_zero: bool = strip_zero) -> str:
+            if not np.isfinite(value):
+                return "--"
+            text = f"{value:.{decimals(value)}f}"
+            return text.removeprefix("0") if strip_zero else text
+
         for dataset in sorted(rows["dataset"].unique()):
             subset = rows.loc[rows["dataset"] == dataset]
             values = pd.concat([subset["baseline"], subset["selected"]]).astype(float)
             best = fmt(float(values.max() if higher_is_better else values.min()))
 
-            def _cell(value: float, best: str = best) -> str:
+            def _cell(value: float, se: float, best: str = best) -> str:
                 text = fmt(value)
-                return rf"\textbf{{{text}}}" if text == best else text
+                shown = rf"\textbf{{{text}}}" if text == best else text
+                return _with_se(shown, se, decimals(value), strip_zero=strip_zero)
 
             cells = []
             for model in models:
@@ -497,49 +619,17 @@ def write_dataset_tables(panel: pd.DataFrame, output_dir: Path) -> list[Path]:
                     cells.append("--")
                     continue
                 row = match.iloc[0]
-                cells.append(f"{_cell(float(row['baseline']))} / {_cell(float(row['selected']))}")
-            lines.append(dataset.replace("_", " ") + " & " + " & ".join(cells) + r" \\")
+                cells.append(
+                    _stack(
+                        _cell(float(row["baseline"]), float(row["baseline_se"])),
+                        _cell(float(row["selected"]), float(row["selected_se"])),
+                    )
+                )
+            if lines[-1] != r"\midrule":
+                lines.append(DATASET_RULE)
+            lines.append(dataset.replace("_", " ") + " & " + METHOD_LABELS + " & " + " & ".join(cells) + r" \\")
         lines += [r"\bottomrule", r"\end{tabular}", ""]
         path = output_dir / f"datasets_{task}.tex"
-        path.write_text("\n".join(lines), encoding="utf-8")
-        paths.append(path)
-    return paths
-
-
-def write_gain_tables(panel: pd.DataFrame, output_dir: Path) -> list[Path]:
-    """Appendix tables (one per task type): the fine-tuning gain G of every model on every dataset.
-
-    G is the ROC-AUC difference (binary) or the log ratio of ICL to SFT log-loss or RMSE, averaged over the runs of a
-    dataset, so positive values favour SFT. The largest gain of a dataset is bold (displayed ties are all bold).
-    """
-    models = _table_models(panel)
-    paths = []
-    for task in TASK_ORDER:
-        rows = panel.loc[panel["task_family"] == task]
-        lines = _table_header(models)
-        # ROC-AUC differences are small, so they get one more decimal than the log ratios.
-        digits = 4 if task == "binary" else 3
-
-        def fmt(value: float, digits: int = digits) -> str:
-            if not np.isfinite(value):
-                return "--"
-            text = f"{value:+.{digits}f}"
-            # A rounded zero carries no sign.
-            return f"{0:.{digits}f}" if float(text) == 0 else text
-
-        for dataset in sorted(rows["dataset"].unique()):
-            subset = rows.loc[rows["dataset"] == dataset]
-            gains = {model: subset.loc[subset["model"] == model, "effect"] for model in models}
-            shown = {model: fmt(float(values.iloc[0])) if len(values) else "--" for model, values in gains.items()}
-            best = max((float(text) for text in shown.values() if text != "--"), default=None)
-            cells = []
-            for model in models:
-                text = shown[model]
-                cell = "--" if text == "--" else f"${text}$"
-                cells.append(rf"$\mathbf{{{text}}}$" if text != "--" and float(text) == best else cell)
-            lines.append(dataset.replace("_", " ") + " & " + " & ".join(cells) + r" \\")
-        lines += [r"\bottomrule", r"\end{tabular}", ""]
-        path = output_dir / f"gains_{task}.tex"
         path.write_text("\n".join(lines), encoding="utf-8")
         paths.append(path)
     return paths
@@ -583,7 +673,7 @@ def generate_paper_assets(*, paper_root: Path, config_path: Path = DEFAULT_CONFI
             repo_root=REPO_ROOT, results_root=results_root, analysis=analysis, studies=studies, output_dir=figures
         )
     write_dataset_tables(panel, tables)
-    write_gain_tables(panel, tables)
+    plot_gain_heatmap(panel, figures)
     critical_difference = critical_difference_ranks(panel)
     plot_critical_difference(critical_difference, figures)
     gains = (
